@@ -1,0 +1,1066 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Plan A：30GB + Gmail Add On → 30GB + AI Ultra → AI Ultra。
+
+只构造 Billing 9.1.0 结算参数并拉起 Play 收银台，不自动点击购买。
+"""
+
+import argparse
+import html
+import json
+import re
+import sys
+import threading
+import time
+from decimal import Decimal
+from pathlib import Path
+
+STAGE_INITIAL = "initial"
+STAGE_ADD_ULTRA = "add-ultra"
+STAGE_STRIP_BASE = "strip-base"
+STAGE_AUTO = "auto"
+STAGE_INSPECT = "inspect"
+
+BASE_SKU = "g1.30gb"
+GMAIL_SKU = "g1.workspace_addon"
+ULTRA_SKU = "g1.ai.pro"
+WITHOUT_PRORATION = 3
+DEFAULT_STATE_PATH = "multiline-ultra-report/plan-a-state.json"
+DEFAULT_BILLING_MODULE = "/data/local/tmp/module_910.apk"
+DEFAULT_BILLING_MODULE_SOURCE = str(
+    Path(__file__).resolve().parent / "modules" / "module_910.apk"
+)
+
+
+class OfferSelectionError(ValueError):
+    """没有满足当前阶段条件的 Offer。"""
+
+
+class StateError(RuntimeError):
+    """订单状态或设备流程不满足继续执行的条件。"""
+
+
+class UserAborted(RuntimeError):
+    """用户没有确认收银台结果。"""
+
+
+def _micros(value):
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def select_regular_offer(offers, product_id):
+    """选择单阶段普通付费月付 Offer。"""
+    for row in offers:
+        if row.get("product") != product_id or not row.get("token"):
+            continue
+        phases = row.get("phases")
+        if not isinstance(phases, list) or len(phases) != 1:
+            continue
+        recurring = phases[0]
+        if recurring.get("period") == "P1M" and (_micros(recurring.get("micros")) or 0) > 0:
+            return row
+    raise OfferSelectionError("%s 没有单阶段普通付费 P1M Offer" % product_id)
+
+
+def _offer_micros(row):
+    return _micros(row["phases"][0]["micros"]) or 0
+
+
+class StateStore:
+    """保存连续换购所需的最新 purchaseToken 和各商品 Offer token。"""
+
+    VERSION = 1
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    @staticmethod
+    def empty():
+        return {
+            "version": StateStore.VERSION,
+            "latest_token": "",
+            "account": "",
+            "products": [],
+            "offer_tokens": {},
+            "last_stage": "",
+            "history": [],
+        }
+
+    def load(self):
+        if not self.path.exists():
+            return self.empty()
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise StateError("无法读取订单状态：%s" % exc) from exc
+        valid = (
+            isinstance(data, dict)
+            and data.get("version") == self.VERSION
+            and isinstance(data.get("latest_token"), str)
+            and isinstance(data.get("products"), list)
+            and isinstance(data.get("offer_tokens"), dict)
+            and isinstance(data.get("last_stage"), str)
+            and isinstance(data.get("history"), list)
+        )
+        if not valid:
+            raise StateError("订单状态格式异常；请备份状态文件后从 initial 重新执行")
+        return data
+
+    def save(self, state):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(self.path)
+
+    def record(self, purchase, offer_tokens, stage):
+        token = purchase.get("purchaseToken") if purchase else ""
+        if not token:
+            raise StateError("缺少最新 purchaseToken，停止后续阶段")
+        state = self.load()
+        state["latest_token"] = token
+        state["account"] = purchase.get("account") or state.get("account", "")
+        state["products"] = list(purchase.get("products") or [])
+        merged = dict(state.get("offer_tokens") or {})
+        merged.update({key: value for key, value in offer_tokens.items() if value})
+        state["offer_tokens"] = merged
+        state["last_stage"] = stage
+        state["history"].append({
+            "stage": stage,
+            "purchaseToken": token,
+            "products": state["products"],
+            "purchaseTime": purchase.get("purchaseTime", 0),
+        })
+        state["history"] = state["history"][-20:]
+        self.save(state)
+        return state
+
+
+def build_launch_message(stage, offers, state):
+    """生成固定 Plan A 阶段的 Frida launch 消息。"""
+    saved_tokens = state.get("offer_tokens") or {}
+    old_token = "" if stage == STAGE_INITIAL else state.get("latest_token") or ""
+    if stage != STAGE_INITIAL and not old_token:
+        raise StateError("没有上一阶段的 purchaseToken；请先完成前一阶段")
+
+    if stage == STAGE_INITIAL:
+        items = [
+            {"product": BASE_SKU, "offerToken": select_regular_offer(offers, BASE_SKU)["token"], "keep": False},
+            {"product": GMAIL_SKU, "offerToken": select_regular_offer(offers, GMAIL_SKU)["token"], "keep": False},
+        ]
+    elif stage == STAGE_ADD_ULTRA:
+        base_token = saved_tokens.get(BASE_SKU)
+        if not base_token:
+            raise StateError("缺少 30GB 原始 Offer token；请从 initial 重新执行")
+        items = [
+            {"product": BASE_SKU, "offerToken": base_token, "keep": True},
+            {
+                "product": ULTRA_SKU,
+                "offerToken": select_regular_offer(offers, ULTRA_SKU)["token"],
+                "keep": False,
+                "replaceFrom": GMAIL_SKU,
+                "replacementMode": WITHOUT_PRORATION,
+            },
+        ]
+    elif stage == STAGE_STRIP_BASE:
+        # 与 g1_planA/fix_ultra.py 一致：Ultra 自身 KEEP_EXISTING，不能带 offerToken。
+        # 30GB 不在新列表且未保留，因此由 Play 标记为移除。
+        items = [{"product": ULTRA_SKU, "offerToken": "", "keep": True}]
+    else:
+        raise ValueError("不支持的下单阶段：%s" % stage)
+
+    message = {
+        "action": "launch",
+        "stage": stage,
+        "oldToken": old_token,
+        "items": items,
+        "expectedProducts": [row["product"] for row in items],
+    }
+    if stage == STAGE_INITIAL:
+        message["expectedTotalMicros"] = (
+            _offer_micros(select_regular_offer(offers, BASE_SKU))
+            + _offer_micros(select_regular_offer(offers, GMAIL_SKU))
+        )
+    elif stage == STAGE_ADD_ULTRA:
+        message["expectedCombinedMicros"] = (
+            _offer_micros(select_regular_offer(offers, BASE_SKU))
+            + _offer_micros(select_regular_offer(offers, ULTRA_SKU))
+        )
+    elif stage == STAGE_STRIP_BASE:
+        # 第三步只使用 item 级 KEEP_EXISTING，不设置全局 replacementMode。
+        message["expectedUltraMicros"] = _offer_micros(select_regular_offer(offers, ULTRA_SKU))
+        message["expectedCombinedMicros"] = (
+            _offer_micros(select_regular_offer(offers, BASE_SKU))
+            + _offer_micros(select_regular_offer(offers, ULTRA_SKU))
+        )
+    return message
+
+
+FRIDA_JS = r'''// Plan A：Billing 9.1.0 Item 级替换，不自动确认购买。
+var dexLoader = null, ctxRef = null, clientRef = null;
+var pdMap = {}, replacementParamsClass = null, billingReady = false, pending = [];
+var reconnectTimer = null;
+var KEEP_EXISTING = 6;
+function L(value) { Java.classFactory.loader = value; }
+function S(value) { send(value); }
+
+function getActivity() {
+  L(null);
+  try {
+    var AT = Java.use("android.app.ActivityThread");
+    var Activity = Java.use("android.app.Activity");
+    var activities = AT.currentActivityThread().mActivities.value;
+    var iterator = activities.values().iterator();
+    while (iterator.hasNext()) {
+      var record = iterator.next();
+      var field = record.getClass().getDeclaredField("activity");
+      field.setAccessible(true);
+      var activity = Java.cast(field.get(record), Activity);
+      if (!activity.isFinishing() && !activity.isDestroyed()) return activity;
+    }
+  } catch (e) { S({ev: "error", where: "getActivity", message: String(e)}); }
+  return null;
+}
+
+function queryProducts(products) {
+  L(dexLoader);
+  var Product = Java.use("com.android.billingclient.api.QueryProductDetailsParams$Product");
+  var Params = Java.use("com.android.billingclient.api.QueryProductDetailsParams");
+  var Listener = Java.use("com.android.billingclient.api.ProductDetailsResponseListener");
+  var callback = Java.registerClass({
+    name: "pa.Q" + Date.now(), implements: [Listener], methods: {
+      onProductDetailsResponse: function(result, detailsOrResult, maybeList) {
+        try {
+          L(dexLoader);
+          var list = maybeList || (detailsOrResult && detailsOrResult.getProductDetailsList
+            ? detailsOrResult.getProductDetailsList() : detailsOrResult);
+          var code = result.getResponseCode();
+          if (code !== 0) {
+            S({ev: "error", where: "queryProducts", code: code,
+               message: String(result.getDebugMessage() || "")});
+            return;
+          }
+          var PD = Java.use("com.android.billingclient.api.ProductDetails");
+          var Offer = Java.use("com.android.billingclient.api.ProductDetails$SubscriptionOfferDetails");
+          var Phase = Java.use("com.android.billingclient.api.ProductDetails$PricingPhase");
+          var rows = [];
+          pdMap = {};
+          for (var i = 0; list && i < list.size(); i++) {
+            var pd = Java.cast(list.get(i), PD);
+            var productId = String(pd.getProductId());
+            pdMap[productId] = pd;
+            var offers = pd.getSubscriptionOfferDetails();
+            if (!offers) continue;
+            for (var j = 0; j < offers.size(); j++) {
+              var offer = Java.cast(offers.get(j), Offer);
+              var phaseList = offer.getPricingPhases().getPricingPhaseList();
+              var phases = [];
+              for (var k = 0; k < phaseList.size(); k++) {
+                var phase = Java.cast(phaseList.get(k), Phase);
+                phases.push({
+                  micros: String(phase.getPriceAmountMicros()),
+                  period: String(phase.getBillingPeriod()),
+                  cycles: phase.getBillingCycleCount(),
+                  formatted: String(phase.getFormattedPrice())
+                });
+              }
+              rows.push({
+                product: productId,
+                id: String(offer.getOfferId()),
+                token: String(offer.getOfferToken()),
+                title: String(pd.getTitle()),
+                phases: phases
+              });
+            }
+          }
+          S({ev: "offers", rows: rows});
+        } catch (e) { S({ev: "error", where: "onProductDetails", message: String(e)}); }
+      }
+    }
+  });
+  var requested = Java.use("java.util.ArrayList").$new();
+  for (var i = 0; i < products.length; i++) {
+    requested.add(Product.newBuilder().setProductId(products[i]).setProductType("subs").build());
+  }
+  clientRef.queryProductDetailsAsync(Params.newBuilder().setProductList(requested).build(), callback.$new());
+}
+
+function launch(message) {
+  S({ev: "launch_stage", detail: "begin"});
+  L(dexLoader);
+  if (!replacementParamsClass) throw new Error("Plan A 需要 Billing 9.1.0 Item 级替换 API");
+  var PDP = Java.use("com.android.billingclient.api.BillingFlowParams$ProductDetailsParams");
+  var BFP = Java.use("com.android.billingclient.api.BillingFlowParams");
+  var list = Java.use("java.util.ArrayList").$new();
+  for (var i = 0; i < message.items.length; i++) {
+    var item = message.items[i];
+    var pd = pdMap[item.product];
+    if (!pd) throw new Error("ProductDetails 未加载：" + item.product);
+    var builder = PDP.newBuilder().setProductDetails(pd);
+    if (item.keep) {
+      var kept = replacementParamsClass.newBuilder()
+        .setOldProductId(item.product).setReplacementMode(KEEP_EXISTING).build();
+      builder = builder.setSubscriptionProductReplacementParams(kept);
+    } else {
+      if (!item.offerToken) throw new Error("缺少 offerToken：" + item.product);
+      builder = builder.setOfferToken(item.offerToken);
+      if (item.replaceFrom) {
+        var replacement = replacementParamsClass.newBuilder()
+          .setOldProductId(item.replaceFrom).setReplacementMode(item.replacementMode).build();
+        builder = builder.setSubscriptionProductReplacementParams(replacement);
+      }
+    }
+    list.add(builder.build());
+  }
+  var flow = BFP.newBuilder().setProductDetailsParamsList(list);
+  if (message.oldToken) {
+    var SUP = Java.use("com.android.billingclient.api.BillingFlowParams$SubscriptionUpdateParams");
+    var update = SUP.newBuilder().setOldPurchaseToken(message.oldToken);
+    if (message.replacementMode) update = update.setSubscriptionReplacementMode(message.replacementMode);
+    flow = flow.setSubscriptionUpdateParams(update.build());
+  }
+  S({ev: "launch_stage", detail: "params_built", items: message.items.length});
+  var params = flow.build();
+  var activity = getActivity();
+  if (!activity) { S({ev: "error", where: "launch", message: "没有可用 Activity"}); return; }
+  L(null);
+  var Handler = Java.use("android.os.Handler"), Looper = Java.use("android.os.Looper");
+  var Runnable = Java.use("java.lang.Runnable");
+  var runner = Java.registerClass({
+    name: "pa.R" + Date.now(), implements: [Runnable], methods: {
+      run: function() {
+        try {
+          L(dexLoader);
+          var Activity = Java.use("android.app.Activity");
+          var result = clientRef.launchBillingFlow(Java.cast(activity, Activity), params);
+          S({ev: "launched", stage: message.stage, code: result.getResponseCode(),
+             message: String(result.getDebugMessage() || "")});
+        } catch (e) { S({ev: "error", where: "launchBillingFlow", message: String(e)}); }
+      }
+    }
+  });
+  Handler.$new(Looper.getMainLooper()).post(runner.$new());
+}
+
+function queryPurchases() {
+  L(dexLoader);
+  var Params = Java.use("com.android.billingclient.api.QueryPurchasesParams");
+  var Listener = Java.use("com.android.billingclient.api.PurchasesResponseListener");
+  var callback = Java.registerClass({
+    name: "pa.P" + Date.now(), implements: [Listener], methods: {
+      onQueryPurchasesResponse: function(result, list) {
+        try {
+          var rows = [];
+          var Purchase = Java.use("com.android.billingclient.api.Purchase");
+          for (var i = 0; list && i < list.size(); i++) {
+            var purchase = Java.cast(list.get(i), Purchase);
+            var source = purchase.getProducts(), products = [];
+            for (var j = 0; j < source.size(); j++) products.push(String(source.get(j)));
+            var orderId = "";
+            try { orderId = String(purchase.getOrderId() || ""); } catch (_) {}
+            rows.push({
+              products: products,
+              purchaseToken: String(purchase.getPurchaseToken()),
+              purchaseTime: Number(String(purchase.getPurchaseTime())),
+              purchaseState: purchase.getPurchaseState(),
+              acknowledged: purchase.isAcknowledged(),
+              orderId: orderId
+            });
+          }
+          S({ev: "purchases", code: result.getResponseCode(), rows: rows});
+        } catch (e) { S({ev: "error", where: "queryPurchases", message: String(e)}); }
+      }
+    }
+  });
+  clientRef.queryPurchasesAsync(Params.newBuilder().setProductType("subs").build(), callback.$new());
+}
+
+function handle(message) {
+  try {
+    if (message.action === "query") queryProducts(message.products || []);
+    else if (message.action === "launch") launch(message);
+    else if (message.action === "verify") queryPurchases();
+  } catch (e) { S({ev: "error", where: String(message.action || "command"), message: String(e)}); }
+}
+
+function commandHandler(message) {
+  if (!billingReady) pending.push(message);
+  else handle(message);
+  recv("command", commandHandler);
+}
+recv("command", commandHandler);
+
+function boot() {
+  Java.perform(function() {
+    try {
+      L(null);
+      ctxRef = Java.use("android.app.ActivityThread").currentApplication().getApplicationContext();
+      var Dex = Java.use("dalvik.system.DexClassLoader");
+      dexLoader = Dex.$new("/data/local/tmp/module_910.apk",
+        ctxRef.getCodeCacheDir().getAbsolutePath(), null, ctxRef.getClassLoader());
+      L(dexLoader);
+      var BillingClient = Java.use("com.android.billingclient.api.BillingClient");
+      var PurchaseListener = Java.use("com.android.billingclient.api.PurchasesUpdatedListener");
+      var listener = Java.registerClass({
+        name: "pa.L" + Date.now(), implements: [PurchaseListener], methods: {
+          onPurchasesUpdated: function(result, purchases) {
+            S({ev: "purchase_cb", code: result.getResponseCode(),
+               message: String(result.getDebugMessage() || "")});
+          }
+        }
+      });
+      var builder = BillingClient.newBuilder(ctxRef).setListener(listener.$new());
+      try {
+        var Pending = Java.use("com.android.billingclient.api.PendingPurchasesParams");
+        builder.enablePendingPurchases(Pending.newBuilder().enableOneTimeProducts().build());
+      } catch (_) {
+        try { builder.enablePendingPurchases(); } catch (_) {}
+      }
+      clientRef = builder.build();
+      try {
+        replacementParamsClass = Java.use("com.android.billingclient.api.BillingFlowParams$ProductDetailsParams$SubscriptionProductReplacementParams");
+      } catch (_) { replacementParamsClass = null; }
+      var StateListener = Java.use("com.android.billingclient.api.BillingClientStateListener");
+      var stateListener = Java.registerClass({
+        name: "pa.S" + Date.now(), implements: [StateListener], methods: {
+          onBillingSetupFinished: function(result) {
+            var code = result.getResponseCode();
+            if (code !== 0) {
+              S({ev: "error", where: "billingSetup", code: code,
+                 message: String(result.getDebugMessage() || "")});
+              return;
+            }
+            if (!replacementParamsClass) {
+              S({ev: "error", where: "billingSetup", message: "未找到 Billing 9.1.0 Item 级替换 API"});
+              return;
+            }
+            billingReady = true;
+            S({ev: "ready"});
+            for (var i = 0; i < pending.length; i++) handle(pending[i]);
+            pending = [];
+          },
+          onBillingServiceDisconnected: function() {
+            billingReady = false;
+            S({ev: "disconnected"});
+            if (reconnectTimer) return;
+            reconnectTimer = setTimeout(function() {
+              reconnectTimer = null;
+              try {
+                L(dexLoader);
+                clientRef.startConnection(stateListener.$new());
+                S({ev: "reconnecting"});
+              } catch (e) {
+                S({ev: "error", where: "billingReconnect", message: String(e)});
+              }
+            }, 1000);
+          }
+        }
+      });
+      clientRef.startConnection(stateListener.$new());
+    } catch (e) { S({ev: "error", where: "boot", message: String(e)}); }
+  });
+}
+
+var tries = 0;
+var timer = setInterval(function() {
+  try {
+    L(null);
+    var app = Java.use("android.app.ActivityThread").currentApplication();
+    tries++;
+    if (app || tries > 10) { clearInterval(timer); boot(); }
+  } catch (_) {
+    tries++;
+    if (tries > 10) { clearInterval(timer); boot(); }
+  }
+}, 400);
+setInterval(function() {}, 1000);
+'''
+
+
+def auto_stages(state=None):
+    stages = [STAGE_INITIAL, STAGE_ADD_ULTRA, STAGE_STRIP_BASE]
+    last_stage = (state or {}).get("last_stage") or ""
+    if last_stage in stages:
+        return stages[stages.index(last_stage) + 1:]
+    return stages
+
+
+def can_advance(launched, purchase):
+    return bool(
+        launched and launched.get("code") == 0 and purchase and purchase.get("purchaseToken")
+    )
+
+
+def select_stage_purchase(purchases, expected_products, previous_tokens=()):
+    expected = set(expected_products)
+    if isinstance(previous_tokens, str):
+        previous_tokens = {previous_tokens}
+    else:
+        previous_tokens = set(previous_tokens)
+    candidates = []
+    for row in purchases:
+        if row.get("purchaseState", 1) != 1:
+            continue
+        token = row.get("purchaseToken") or ""
+        if not token or token in previous_tokens:
+            continue
+        if expected == set(row.get("products") or []):
+            candidates.append(row)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda row: int(row.get("purchaseTime") or 0))
+
+
+def select_deferred_strip_purchase(purchases, previous_token, previous_tokens=()):
+    """人工确认后，接受仅 Ultra 新订单或当前周期仍为组合方案的延期变更。"""
+    excluded = {previous_tokens} if isinstance(previous_tokens, str) else set(previous_tokens)
+    excluded.add(previous_token)
+    immediate = select_stage_purchase(purchases, {ULTRA_SKU}, excluded)
+    if immediate:
+        return immediate
+    previous_time = max([
+        _micros(row.get("purchaseTime")) or 0
+        for row in purchases if row.get("purchaseToken") == previous_token
+    ] or [0])
+    candidates = []
+    for row in purchases:
+        token = row.get("purchaseToken") or ""
+        purchase_time = _micros(row.get("purchaseTime")) or 0
+        if row.get("purchaseState", 1) != 1 or not token:
+            continue
+        if set(row.get("products") or []) != {BASE_SKU, ULTRA_SKU}:
+            continue
+        if token in excluded and token != previous_token:
+            continue
+        if token != previous_token and previous_time and purchase_time < previous_time:
+            continue
+        candidates.append(row)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda row: _micros(row.get("purchaseTime")) or 0)
+
+
+def library_row_to_purchase(raw, account=""):
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    token = data.get("purchaseToken") or ""
+    products = data.get("productIds") or []
+    if not products and data.get("productId"):
+        products = [data["productId"]]
+    if not token or not products:
+        return None
+    row = {
+        "products": products,
+        "purchaseToken": token,
+        "purchaseTime": data.get("purchaseTime", 0),
+        "purchaseState": 1 if data.get("purchaseState") == 0 else 0,
+        "orderId": data.get("orderId", ""),
+    }
+    if account:
+        row["account"] = account
+    return row
+
+
+def query_library_purchases(device):
+    """直接读取 Play library.db，避开 Frida Purchase 回调的类加载/超时问题。"""
+    remote = "/data/local/tmp/plan_a_library_live.db"
+    local = Path("multiline-ultra-report/library-live.db")
+    local.parent.mkdir(parents=True, exist_ok=True)
+    device.sh(
+        "shell",
+        "cp /data/data/com.android.vending/databases/library.db %s 2>/dev/null; chmod 666 %s" % (
+            remote, remote,
+        ),
+    )
+    device.sh("pull", remote, str(local), check=True)
+    import sqlite3
+    con = sqlite3.connect(str(local))
+    try:
+        raw_rows = con.execute(
+            "select account, inapp_purchase_data from ownership where doc_id like '%g1.%'"
+        ).fetchall()
+    finally:
+        con.close()
+    rows = [library_row_to_purchase(raw, account) for account, raw in raw_rows]
+    return [row for row in rows if row]
+
+
+def products_for_query(stage):
+    if stage == STAGE_INITIAL:
+        return [BASE_SKU, GMAIL_SKU]
+    if stage == STAGE_ADD_ULTRA:
+        return [BASE_SKU, ULTRA_SKU]
+    if stage == STAGE_STRIP_BASE:
+        return [BASE_SKU, ULTRA_SKU]
+    return [BASE_SKU, GMAIL_SKU, ULTRA_SKU]
+
+
+def validate_stage_state(stage, state):
+    prerequisites = {
+        STAGE_ADD_ULTRA: (STAGE_INITIAL, {BASE_SKU, GMAIL_SKU}),
+        STAGE_STRIP_BASE: (STAGE_ADD_ULTRA, {BASE_SKU, ULTRA_SKU}),
+    }
+    if stage not in prerequisites:
+        return
+    previous_stage, expected_products = prerequisites[stage]
+    if state.get("last_stage") != previous_stage or set(state.get("products") or []) != expected_products:
+        raise StateError(
+            "状态与 %s 不匹配；请先完成 %s 并回查商品 %s" % (
+                stage, previous_stage, sorted(expected_products),
+            )
+        )
+
+
+def select_completed_stage_purchase(stage, state, purchases, current_account=""):
+    """识别本地漏记、但订单库已完成的阶段，避免恢复时重复拉起收银台。"""
+    expected_by_stage = {
+        STAGE_INITIAL: {BASE_SKU, GMAIL_SKU},
+        STAGE_ADD_ULTRA: {BASE_SKU, ULTRA_SKU},
+        STAGE_STRIP_BASE: {ULTRA_SKU},
+    }
+    expected = expected_by_stage.get(stage)
+    if expected is None:
+        return None
+    history = state.get("history") or []
+    previous_tokens = {state.get("latest_token") or ""}
+    previous_tokens.update(row.get("purchaseToken") or "" for row in history)
+    last_time = max([_micros(row.get("purchaseTime")) or 0 for row in history] or [0])
+    account = current_account or state.get("account") or ""
+    candidates = []
+    for row in purchases:
+        token = row.get("purchaseToken") or ""
+        purchase_time = _micros(row.get("purchaseTime")) or 0
+        if row.get("purchaseState", 1) != 1 or not token or token in previous_tokens:
+            continue
+        if account and (row.get("account") or "").lower() != account.lower():
+            continue
+        if set(row.get("products") or []) != expected:
+            continue
+        if last_time and purchase_time < last_time:
+            continue
+        candidates.append(row)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda row: _micros(row.get("purchaseTime")) or 0)
+
+
+def refresh_stage_token(stage, state, purchases, current_account=""):
+    """换购前用订单库里的最新同账号 token 覆盖本地陈旧状态。"""
+    if stage not in (STAGE_ADD_ULTRA, STAGE_STRIP_BASE):
+        return state
+    required = {BASE_SKU, GMAIL_SKU} if stage == STAGE_ADD_ULTRA else {BASE_SKU, ULTRA_SKU}
+    account = current_account or state.get("account") or ""
+    candidates = []
+    for row in purchases:
+        if row.get("purchaseState", 1) != 1:
+            continue
+        if account and (row.get("account") or "").lower() != account.lower():
+            continue
+        if set(row.get("products") or []) == required:
+            candidates.append(row)
+    if not candidates:
+        raise StateError("当前 Play 订单中没有可换购的有效 token；请检查账号或刷新缓存")
+    latest = max(candidates, key=lambda row: int(row.get("purchaseTime") or 0))
+    state["latest_token"] = latest["purchaseToken"]
+    state["products"] = list(latest.get("products") or [])
+    state["account"] = latest.get("account") or state.get("account") or current_account
+    return state
+
+
+class StageController:
+    def __init__(self, bridge, store, confirm, verify_retries=1, retry_delay=0,
+                 allow_deferred=False):
+        self.bridge = bridge
+        self.store = store
+        self.confirm = confirm
+        self.verify_retries = max(1, verify_retries)
+        self.retry_delay = max(0, retry_delay)
+        self.allow_deferred = allow_deferred
+
+    def run(self, stage):
+        state = self.store.load()
+        current_account = getattr(self.bridge, "current_account", "") or ""
+        state_account = state.get("account") or ""
+        if current_account and state_account and current_account.lower() != state_account.lower():
+            raise StateError(
+                "状态文件属于 %s，当前账号是 %s；请使用对应账号的 --state 文件" % (
+                    state_account, current_account,
+                )
+            )
+        validate_stage_state(stage, state)
+
+        def verified_purchases():
+            rows = self.bridge.verify()
+            if not current_account:
+                return rows
+            return [
+                row for row in rows
+                if (row.get("account") or "").lower() == current_account.lower()
+            ]
+
+        purchases = verified_purchases()
+        completed = select_completed_stage_purchase(stage, state, purchases, current_account)
+        offers = self.bridge.query(products_for_query(stage))
+        if completed:
+            # 本地状态落后于订单库时只补齐记录，绝不再次拉起或点击收银台。
+            message = build_launch_message(stage, offers, state)
+            offer_tokens = {row["product"]: row["offerToken"] for row in message["items"]}
+            self.store.record(completed, offer_tokens, stage)
+            print("已回查到 %s 的完成订单，仅补齐状态，不重复拉起收银台。" % stage, flush=True)
+            return completed
+
+        state = refresh_stage_token(stage, state, purchases, current_account)
+        message = build_launch_message(stage, offers, state)
+        previous_tokens = {row.get("purchaseToken") for row in purchases if row.get("purchaseToken")}
+        previous_tokens.add(message["oldToken"])
+        launched = self.bridge.launch(message)
+        if launched.get("code") != 0:
+            raise StateError("拉起收银台失败：%s" % launched.get("message", launched))
+        def find_stage_purchase():
+            rows = verified_purchases()
+            if stage == STAGE_STRIP_BASE and self.allow_deferred:
+                return select_deferred_strip_purchase(
+                    rows, message["oldToken"], previous_tokens,
+                )
+            return select_stage_purchase(
+                rows, message["expectedProducts"], previous_tokens,
+            )
+
+        if not self.confirm(message, find_stage_purchase):
+            raise UserAborted("未确认购买，流程停止")
+
+        purchase = None
+        for attempt in range(self.verify_retries):
+            purchase = find_stage_purchase()
+            if purchase or attempt + 1 >= self.verify_retries:
+                break
+            if attempt % 10 == 0:
+                print("等待 Play 订单入库… %d/%d" % (
+                    attempt + 1, self.verify_retries,
+                ), flush=True)
+            time.sleep(self.retry_delay)
+        if not can_advance(launched, purchase):
+            raise StateError("没有回查到本阶段商品完全匹配的新订单；不继续下一阶段")
+
+        offer_tokens = {row["product"]: row["offerToken"] for row in message["items"]}
+        self.store.record(purchase, offer_tokens, stage)
+        return purchase
+
+    def run_auto(self):
+        return [self.run(stage) for stage in auto_stages(self.store.load())]
+
+
+def ensure_billing_module(device_module, remote_path, local_source):
+    """Billing 9.1.0 必须从明确的本地 APK 推送，禁止回退旧版。"""
+    if not local_source:
+        raise StateError("必须提供 Billing 9.1.0 本地 APK")
+    source = Path(local_source)
+    if not source.is_file():
+        raise StateError("Billing 模块本地文件不存在：%s" % source)
+    device_module.sh("push", str(source), remote_path, timeout=120, check=True)
+
+
+class FridaBridge:
+    def __init__(self, timeout=90, frida_port=27042, billing_module=DEFAULT_BILLING_MODULE,
+                 billing_module_source=DEFAULT_BILLING_MODULE_SOURCE):
+        self.timeout = timeout
+        self.frida_port = frida_port
+        self.billing_module = billing_module
+        self.billing_module_source = billing_module_source
+        self.events = {}
+        self.payloads = {}
+        self.session = None
+        self.script = None
+        self.device = None
+
+    def __enter__(self):
+        import frida
+        import plan_a_device as device
+
+        self.device = device
+        device.ADB = device.find_adb()
+        device.pick_device()
+        device.ensure_root()
+        device.ensure_network()
+        self.current_account = device.current_google_account()
+        device.stop_frida_server()
+        device.ensure_vending()
+        pid = device.launch_app()
+        if not pid:
+            raise StateError("Google One 进程启动失败")
+        try:
+            device.ensure_frida_server(self.frida_port)
+            ensure_billing_module(device, self.billing_module, self.billing_module_source)
+            device.sh("forward", "tcp:%d" % self.frida_port, "tcp:%d" % self.frida_port)
+            remote = frida.get_device_manager().add_remote_device("127.0.0.1:%d" % self.frida_port)
+            self.session = remote.attach(pid)
+            source = FRIDA_JS.replace(DEFAULT_BILLING_MODULE, self.billing_module)
+            self.script = self.session.create_script(source)
+            self.script.on("message", self._on_message)
+            self.script.load()
+            self._wait("ready")
+            return self
+        except Exception:
+            device.stop_frida_server()
+            raise
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        if self.script:
+            try:
+                self.script.unload()
+            except Exception:
+                pass
+        if self.session:
+            try:
+                self.session.detach()
+            except Exception:
+                pass
+        if self.device:
+            try:
+                self.device.stop_frida_server()
+            except Exception:
+                pass
+
+    def _on_message(self, message, _data):
+        if message.get("type") != "send":
+            payload = {"ev": "error", "where": "frida", "message": str(message)}
+        else:
+            payload = message.get("payload") or {}
+        event = payload.get("ev", "")
+        if not event:
+            return
+        if event == "launch_stage":
+            print("   [launch] %s" % payload, flush=True)
+        elif event == "disconnected":
+            print("   [billing] 连接已断开，等待自动重连…", flush=True)
+        elif event == "reconnecting":
+            print("   [billing] 正在重新连接…", flush=True)
+        self.payloads[event] = payload
+        if event in self.events:
+            self.events[event].set()
+        if event == "error":
+            for waiter in self.events.values():
+                waiter.set()
+
+    def _wait(self, event):
+        if event not in self.payloads and "error" not in self.payloads:
+            waiter = self.events.setdefault(event, threading.Event())
+            if not waiter.wait(self.timeout):
+                raise StateError("等待 Frida 事件超时：%s" % event)
+        if "error" in self.payloads:
+            error = self.payloads.pop("error")
+            raise StateError("%s：%s" % (error.get("where", "Frida"), error.get("message", error)))
+        return self.payloads.get(event) or {}
+
+    def query(self, products):
+        print("   [host] query %s" % products, flush=True)
+        self.events.setdefault("offers", threading.Event()).clear()
+        self.payloads.pop("offers", None)
+        self.payloads.pop("error", None)
+        self.script.post({"type": "command", "action": "query", "products": products})
+        rows = list(self._wait("offers").get("rows") or [])
+        print("   [host] offers=%d" % len(rows), flush=True)
+        return rows
+
+    def launch(self, message):
+        print("   [host] launch %s" % message.get("stage"), flush=True)
+        self.events.setdefault("launched", threading.Event()).clear()
+        self.payloads.pop("launched", None)
+        self.payloads.pop("error", None)
+        self.script.post({"type": "command", **message})
+        return self._wait("launched")
+
+    def verify(self):
+        if not self.device:
+            raise StateError("设备连接尚未建立")
+        return query_library_purchases(self.device)
+
+
+def print_offers(rows):
+    for row in rows:
+        phases = " → ".join(
+            "%s/%s" % (phase.get("formatted"), phase.get("period"))
+            for phase in row.get("phases", [])
+        )
+        print("%s | %s | %s" % (row.get("product"), row.get("id"), phases))
+
+
+def print_purchases(rows):
+    if not rows:
+        print("没有查询到活跃订阅。")
+    for row in sorted(rows, key=lambda item: int(item.get("purchaseTime") or 0), reverse=True):
+        token = row.get("purchaseToken") or ""
+        print("products=%s | token=%s… | time=%s | state=%s" % (
+            ",".join(row.get("products") or []), token[:12], row.get("purchaseTime"), row.get("purchaseState"),
+        ))
+
+
+def price_amounts_micros(text):
+    amounts = set()
+    for match in re.finditer(r"(?:US\$|JP¥|¥|€|£|\$)\s*([0-9][0-9,]*(?:\.\d+)?)", text):
+        value = Decimal(match.group(1).replace(",", ""))
+        amounts.add(int((value * 1000000).to_integral_value()))
+    return amounts
+
+
+def checkout_valid(message, text):
+    text = html.unescape(text)
+    amounts = price_amounts_micros(text)
+    stage = message.get("stage")
+    if stage == STAGE_INITIAL:
+        return bool(
+            "30 GB" in text
+            and "Gmail Professional Add On" in text
+            and message.get("expectedTotalMicros") in amounts
+        )
+    if stage == STAGE_ADD_ULTRA:
+        combined = message.get("expectedCombinedMicros")
+        return bool(
+            "30 GB" in text
+            and "Google AI Ultra (30 TB)" in text
+            and "Gmail Professional Add On" in text
+            and combined in amounts
+            and not (re.search(r"开始日期[：:]\s*今天", text) and combined in amounts)
+        )
+    if stage == STAGE_STRIP_BASE:
+        return bool(
+            "Google AI Ultra (30 TB)" in text
+            and "30 GB + Google AI Ultra" not in text
+            and message.get("expectedUltraMicros") in amounts
+            and message.get("expectedCombinedMicros") not in amounts
+        )
+    return False
+
+
+def subscriptions_valid(message, text):
+    text = html.unescape(text)
+    amounts = price_amounts_micros(text)
+    return bool(
+        "Google AI Ultra" in text
+        and ("下次付款" in text or "Next payment" in text)
+        and message.get("expectedUltraMicros") in amounts
+        and message.get("expectedCombinedMicros") not in amounts
+    )
+
+
+def print_checkout_instructions(message):
+    print("\n阶段：%s" % message["stage"])
+    for row in message["items"]:
+        print("  %s %s" % ("[保留]" if row["keep"] else "[新增/替换]", row["product"]))
+    if message["stage"] == STAGE_INITIAL:
+        print("第 1 步：核对 30GB 与 Gmail Add On 的今日应付、各自优惠和后续总价。")
+    elif message["stage"] == STAGE_ADD_ULTRA:
+        print("第 2 步：核对保留 30GB、替换 Gmail Add On 为 Ultra，以及生效日期与后续总价。")
+    elif message["stage"] == STAGE_STRIP_BASE:
+        print("第 3 步：核对移除 30GB 后只保留 Ultra，以及今日合计、后续价格和生效日期。")
+    else:
+        raise StateError("未知确认阶段：%s" % message["stage"])
+
+
+def listen_checkout(message, device, order_completed=None, timeout=60):
+    """并行监听订单与收银台，只核对页面，不点击订阅。"""
+    print_checkout_instructions(message)
+    print("正在监听收银台和订单（脚本不会点击订阅）…", flush=True)
+    deadline = time.monotonic() + max(0, timeout)
+    next_notice = time.monotonic()
+    next_order_check = time.monotonic()
+    last_order_error = ""
+    while time.monotonic() < deadline:
+        try:
+            text = device.ui_text()
+        except Exception:
+            text = ""
+        now = time.monotonic()
+        if order_completed and now >= next_order_check:
+            completed = None
+            try:
+                completed = order_completed()
+                last_order_error = ""
+            except Exception as exc:
+                if str(exc) != last_order_error:
+                    print("订单暂时读取失败，仍继续监听：%s" % exc, flush=True)
+                    last_order_error = str(exc)
+            if completed:
+                print("已检测到本阶段完成订单，无需再次点击，正在保存状态…", flush=True)
+                return True
+            next_order_check = now + 2
+        if any(error in text for error in (
+            "您已经拥有此内容", "Duplicate purchase", "屡次停止运行", "我们无法更改您的订阅方案",
+        )):
+            raise StateError("收银台返回错误，已停止；不要重复点击订阅")
+        if checkout_valid(message, text):
+            print("已核对收银台商品和金额。请手动点击「订阅」，脚本正在监听订单…", flush=True)
+            return True
+        if now >= next_notice:
+            print("等待预期收银台或完成订单；如果已订阅，请勿重复点击。", flush=True)
+            next_notice = now + 5
+        time.sleep(0.5)
+    raise StateError("等待收银台或完成订单超时；请先检查订单状态，不要重复点击")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Plan A：30GB+Gmail → 30GB+AI Ultra → AI Ultra（手动确认）"
+    )
+    parser.add_argument("--stage", default=STAGE_INSPECT,
+                        choices=[STAGE_INSPECT, STAGE_INITIAL, STAGE_ADD_ULTRA, STAGE_STRIP_BASE, STAGE_AUTO])
+    parser.add_argument("--state", default=DEFAULT_STATE_PATH, help="本地订单状态 JSON")
+    parser.add_argument("--timeout", type=int, default=90, help="每个 Frida 事件的等待秒数")
+    parser.add_argument("--frida-port", type=int, default=27042, help="本机转发后的 Frida 端口")
+    parser.add_argument("--billing-module", default=DEFAULT_BILLING_MODULE,
+                        help="设备上的 Billing 9.1.0 模块路径")
+    parser.add_argument("--billing-module-source", default=DEFAULT_BILLING_MODULE_SOURCE,
+                        help="本地 Billing 9.1.0 APK")
+    return parser.parse_args(argv)
+
+
+def configure_console():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
+def main(argv=None):
+    configure_console()
+    args = parse_args(argv)
+    store = StateStore(args.state)
+    try:
+        with FridaBridge(timeout=args.timeout, frida_port=args.frida_port,
+                         billing_module=args.billing_module,
+                         billing_module_source=args.billing_module_source) as bridge:
+            if args.stage == STAGE_INSPECT:
+                print("=== ProductDetails / Offers ===")
+                print_offers(bridge.query(products_for_query(STAGE_INSPECT)))
+                print("\n=== Purchases ===")
+                print_purchases(bridge.verify())
+                return 0
+            controller = StageController(
+                bridge, store,
+                lambda message, completed: listen_checkout(message, bridge.device, completed),
+                verify_retries=180, retry_delay=1, allow_deferred=True,
+            )
+            if args.stage == STAGE_AUTO:
+                controller.run_auto()
+            else:
+                controller.run(args.stage)
+            print("本阶段已回查并保存。状态文件：%s" % store.path.resolve())
+            return 0
+    except UserAborted as exc:
+        print("已停止：%s" % exc)
+        return 2
+    except (OfferSelectionError, StateError, RuntimeError) as exc:
+        print("错误：%s" % exc)
+        return 1
+    except KeyboardInterrupt:
+        print("用户中断。")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,23 @@
+# Account, purchase-token and order-cache data
+multiline-ultra-report/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv16/
+
+# Local tools and IDE
+.runtime/
+.superpowers/
+.vscode/
+.idea/
+.DS_Store
+
+# Legacy/reference files and release artifacts
+g1_planA/
+*.zip
+
+# Local secrets
+.env
+.env.*
